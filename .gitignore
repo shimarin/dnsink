@@ -4,3 +4,4 @@
 /*.d
 /*.db
 /test.txt
+__pycache__/

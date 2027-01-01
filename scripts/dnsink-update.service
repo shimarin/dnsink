@@ -1,0 +1,23 @@
+# Sample oneshot unit for scripts/update-hagezi.py.
+#
+# Copy update-hagezi.py to a stable location (e.g. /usr/local/lib/dnsink/)
+# or point ExecStart at your checkout, then enable the timer:
+#
+#   install -Dm755 scripts/update-hagezi.py /usr/local/lib/dnsink/update-hagezi.py
+#   install -Dm644 scripts/dnsink-update.service scripts/dnsink-update.timer \
+#       /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now dnsink-update.timer
+#
+# Runs as root so it can write /var/lib/dnsink and reload dnsink.service.
+# The script reloads dnsink automatically when the service is running, and
+# skips the rebuild when the downloaded lists are unchanged.
+[Unit]
+Description=Update dnsink blocklist database from the HaGeZi mirror
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dnsink/update-hagezi.py --db /var/lib/dnsink/rules.db
+Nice=10

@@ -1,0 +1,14 @@
+# Daily blocklist refresh. The mirror republishes every 4-8 hours, but
+# downloading too often can get your connection temporarily blocked, so
+# keep the interval conservative. Change OnCalendar as needed, e.g.
+# OnCalendar=00/6:00:00 for every six hours.
+[Unit]
+Description=Daily dnsink blocklist refresh
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=3600
+Persistent=true
+
+[Install]
+WantedBy=timers.target
