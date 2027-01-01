@@ -171,6 +171,22 @@ retain cached negative answers after a domain is allowed.
 Block logs include domain names and go to standard error. Send `SIGUSR1` to
 print cumulative counters. Under systemd, read the logs with `journalctl -u dnsink`.
 
+### Local exceptions to public blocklists
+
+[scripts/update-hagezi.py](scripts/update-hagezi.py) refreshes the database
+from public blocklists (HaGeZi Pro and Threat Intelligence Feeds, plus the
+warui.intaa.net hosts list) and reloads dnsink when the service is running.
+Run it manually, from cron.daily, or with the sample
+[systemd timer](scripts/dnsink-update.timer). Public lists occasionally
+over-block. To keep a name resolvable, put ordinary rule lines in
+`/etc/dnsink/update-hagezi-overrides.rules`. The script loads that file
+automatically when it exists (no flag required, so a bare cron.daily run
+honours it) and appends it after the downloaded lists. Any matching `allow`
+wins over a block, so `allow example.com` keeps that domain and its
+subdomains resolvable even when a list blocks a specific subdomain. The file
+is named for the updater because dnsink never reads a text rules file at
+runtime; it only consumes the compiled database.
+
 ## Limits
 
 - Only plaintext UDP replies from source port 53 are covered. TCP, DoH, DoT,

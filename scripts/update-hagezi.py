@@ -52,6 +52,13 @@ HAGEZI_LISTS = (
 EXTRA_SOURCES = (
     ("https://warui.intaa.net/adhosts/hosts.txt", "block"),
 )
+# Conventional user-override rules file, picked up automatically when it
+# exists so bare/cron.daily runs (no CLI args) still honour local overrides.
+# Named for the updater (not "dnsink") because dnsink itself never reads a
+# text rules file at runtime; only update-hagezi.py consumes this and folds
+# it into the compiled database. Holds normal rule lines, e.g. "allow
+# xxxx.com" to un-block over-reach.
+DEFAULT_OVERRIDES_RULES = "/etc/dnsink/update-hagezi-overrides.rules"
 USER_AGENT = "dnsink-blocklist-updater/1.0"
 MAX_DOWNLOAD = 64 * 1024 * 1024  # largest list is ~17 MB; cap guards against runaway responses
 RETRY_STATUS = {408, 429, 500, 502, 503, 504}
@@ -279,7 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-url", default=HAGEZI_BASE,
                     help="mirror base URL for the HaGeZi wildcard lists")
     ap.add_argument("--local", default=None,
-                    help="extra rule file appended after the downloaded lists")
+                    help="extra rule file appended after the downloaded lists "
+                         f"(default: {DEFAULT_OVERRIDES_RULES} when it exists)")
     ap.add_argument("--timeout", type=float, default=60.0,
                     help="per-request timeout in seconds")
     ap.add_argument("--min-entries", type=int, default=10000,
@@ -301,7 +309,10 @@ def main(argv: list[str] | None = None) -> int:
         raise Error(f"cannot find dnsink executable: {args.dnsink!r}")
 
     started = time.monotonic()
-    local_rules = load_local(args.local) if args.local else []
+    local_path = args.local
+    if local_path is None and os.path.isfile(DEFAULT_OVERRIDES_RULES):
+        local_path = DEFAULT_OVERRIDES_RULES  # conventional default for bare/cron runs
+    local_rules = load_local(local_path) if local_path else []
     entries: list[tuple[str, str]] = []
     sources: list[str] = []
     # (url, label, action, format). Hosts-format entries become exact-match
@@ -343,10 +354,10 @@ def main(argv: list[str] | None = None) -> int:
              "# Source lists are listed below; see each project for licensing."]
     lines.extend(sources)
     lines.extend(f"{action} {domain}" for action, domain in entries)
-    if args.local:
-        lines.append(f"# Local rules from {args.local}")
+    if local_path:
+        lines.append(f"# Local rules from {local_path}")
         lines.extend(local_rules)
-        print(f"{args.local}: {len(local_rules)} local rules appended")
+        print(f"{local_path}: {len(local_rules)} local rules appended")
     data = ("\n".join(lines) + "\n").encode("ascii")
     digest = hashlib.sha256(data).hexdigest()
 
