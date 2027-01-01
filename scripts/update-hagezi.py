@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Download HaGeZi wildcard blocklists and build a dnsink rule database.
+"""Download blocklists and build a dnsink rule database.
 
 The HaGeZi "plain domain" (wildcard) lists map one-to-one onto dnsink rules:
 a bare ``block example.com`` covers the domain and all its subdomains, just
 like the list entries. This script fetches the configured lists from the
-HaGeZi DNSBunker mirror, converts them to dnsink rule syntax, validates every
-entry against the same constraints dnsink enforces while building, and
+HaGeZi DNSBunker mirror plus extra hosts-format sources (e.g. warui.intaa.net
+for Japanese ad networks), converts them to dnsink rule syntax, validates
+every entry against the same constraints dnsink enforces while building, and
 compiles the result into the GDBM database with ``dnsink --build``.
+
+Hosts-format entries name specific hostnames, so they are imported as
+exact-match rules (``block =domain``) instead of bare rules, which would
+additionally cover every subdomain — more than the source list promises.
 
 The database is replaced atomically and a running dnsink picks it up on
 SIGHUP, so updating is safe at any time: after a successful build the
@@ -14,7 +19,7 @@ script reloads dnsink when the service is running (--no-reload to skip).
 If anything looks wrong — empty download, too few entries, invalid content —
 the script aborts and leaves the previous database untouched.
 
-Lists are licensed under GPL-3.0:
+HaGeZi lists are licensed under GPL-3.0:
 https://github.com/hagezi/dns-blocklists
 """
 from __future__ import annotations
@@ -22,6 +27,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import ipaddress
 import os
 import re
 import shutil
@@ -32,14 +38,19 @@ import time
 import urllib.error
 import urllib.request
 
-BASE_URL = "https://hagezi-mirror.dnsbunker.org/wildcard/"
-# (file, action) pairs. Any matching "allow" wins over "block" in dnsink,
-# so order here does not matter; the referral allowlist comes last for
-# readability of the generated rules file.
-LISTS = (
+HAGEZI_BASE = "https://hagezi-mirror.dnsbunker.org/wildcard/"
+# (file, action) pairs fetched from HAGEZI_BASE. Any matching "allow" wins
+# over "block" in dnsink, so order does not matter; the referral allowlist
+# comes last for readability of the generated rules file.
+HAGEZI_LISTS = (
     ("pro-onlydomains.txt", "block"),
     ("tif-onlydomains.txt", "block"),
     ("whitelist-referral-onlydomains.txt", "allow"),
+)
+# Extra sources in hosts format ("0.0.0.0 domain"), imported as exact-match
+# rules. warui.intaa.net covers Japanese ad networks HaGeZi misses.
+EXTRA_SOURCES = (
+    ("https://warui.intaa.net/adhosts/hosts.txt", "block"),
 )
 USER_AGENT = "dnsink-blocklist-updater/1.0"
 MAX_DOWNLOAD = 64 * 1024 * 1024  # largest list is ~17 MB; cap guards against runaway responses
@@ -175,6 +186,43 @@ def parse_list(raw: bytes, name: str):
     return domains, meta, bad
 
 
+def parse_hosts(raw: bytes, name: str):
+    """Parse a hosts-format list ("IP hostname...") into (domains, {}, bad).
+
+    Every hostname after a valid IP prefix is a candidate entry; anything
+    that fails validation is reported as bad instead of aborting the run.
+    """
+    try:
+        text = raw.decode("utf-8", errors="replace")
+    except UnicodeDecodeError as e:  # pragma: no cover - replace never raises
+        raise Error(f"{name}: undecodable content: {e}") from e
+    domains: list[str] = []
+    bad: list[tuple[int, str]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split()
+        try:
+            ipaddress.ip_address(fields[0])
+        except ValueError:
+            bad.append((lineno, line))
+            continue
+        for host in fields[1:]:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                bad.append((lineno, host))  # IP literal, not a DNS name
+                continue
+            if valid_domain(host):
+                domains.append(host.lower())
+            else:
+                bad.append((lineno, host))
+    return domains, {}, bad
+
+
 def load_local(path: str) -> list[str]:
     """Read a user rules file, validating strictly; return rule lines."""
     rules: list[str] = []
@@ -219,7 +267,8 @@ def atomic_write(path: str, data: bytes, mode: int = 0o644) -> None:
 def main(argv: list[str] | None = None) -> int:
     setup_logging()
     ap = argparse.ArgumentParser(
-        description="Download HaGeZi blocklists and build the dnsink database.",
+        description="Download blocklists (HaGeZi + extra hosts sources) "
+                    "and build the dnsink database.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     ap.add_argument("--db", default="/var/lib/dnsink/rules.db",
@@ -227,8 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rules", default=None,
                     help="generated rule text (default: hagezi-rules.txt next to --db)")
     ap.add_argument("--dnsink", default="dnsink", help="dnsink executable")
-    ap.add_argument("--base-url", default=BASE_URL,
-                    help="mirror base URL for wildcard lists")
+    ap.add_argument("--base-url", default=HAGEZI_BASE,
+                    help="mirror base URL for the HaGeZi wildcard lists")
     ap.add_argument("--local", default=None,
                     help="extra rule file appended after the downloaded lists")
     ap.add_argument("--timeout", type=float, default=60.0,
@@ -255,36 +304,43 @@ def main(argv: list[str] | None = None) -> int:
     local_rules = load_local(args.local) if args.local else []
     entries: list[tuple[str, str]] = []
     sources: list[str] = []
-    for name, action in LISTS:
-        url = args.base_url.rstrip("/") + "/" + name
+    # (url, label, action, format). Hosts-format entries become exact-match
+    # rules ("block =domain"): hosts files name specific hostnames, and bare
+    # dnsink rules would additionally cover every subdomain.
+    jobs = [(args.base_url.rstrip("/") + "/" + name, name, action, "domains")
+            for name, action in HAGEZI_LISTS]
+    jobs += [(url, url, action, "hosts") for url, action in EXTRA_SOURCES]
+    for url, label, action, fmt in jobs:
         raw = fetch(url, args.timeout)
-        domains, meta, bad = parse_list(raw, name)
+        domains, meta, bad = (parse_hosts if fmt == "hosts" else parse_list)(raw, label)
         if not domains:
-            print(f"warning: {name} contains no entries", file=sys.stderr)
+            print(f"warning: {label} contains no entries", file=sys.stderr)
         for lineno, line in bad[:5]:
-            print(f"warning: {name}:{lineno}: skipping invalid entry {line!r}",
+            print(f"warning: {label}:{lineno}: skipping invalid entry {line!r}",
                   file=sys.stderr)
         if len(bad) > 5:
-            print(f"warning: {name}: {len(bad)} invalid entries skipped in total",
+            print(f"warning: {label}: {len(bad)} invalid entries skipped in total",
                   file=sys.stderr)
         expected = meta.get("Number of entries")
         try:
             if expected is not None and int(expected) != len(domains):
-                print(f"warning: {name}: header claims {expected} entries, parsed {len(domains)}",
+                print(f"warning: {label}: header claims {expected} entries, parsed {len(domains)}",
                       file=sys.stderr)
         except ValueError:
             pass
-        version = meta.get("Version", "unknown")
-        sources.append(f"# {action} {name} v{version} ({len(domains)} entries)")
-        entries.extend((action, d) for d in domains)
-        print(f"{name}: {len(domains)} {action} rules (version {version})")
+        version = meta.get("Version")
+        vtag = f" v{version}" if version else ""
+        prefix = "=" if fmt == "hosts" else ""
+        sources.append(f"# {action} {url}{vtag} ({len(domains)} entries)")
+        entries.extend((action, prefix + d) for d in domains)
+        print(f"{label}: {len(domains)} {action} rules{vtag}")
 
     if len(entries) < args.min_entries:
         raise Error(f"only {len(entries)} rules parsed; refusing to build "
                     f"(--min-entries {args.min_entries})")
 
     lines = ["# Generated by scripts/update-hagezi.py - do not edit.",
-             "# Sources (GPL-3.0): https://github.com/hagezi/dns-blocklists"]
+             "# Source lists are listed below; see each project for licensing."]
     lines.extend(sources)
     lines.extend(f"{action} {domain}" for action, domain in entries)
     if args.local:
