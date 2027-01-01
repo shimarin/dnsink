@@ -1,0 +1,6 @@
+/dnsink
+/tests
+/*.o
+/*.d
+/*.db
+/test.txt

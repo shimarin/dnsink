@@ -1,0 +1,4 @@
+# bare name includes subdomains; "=" means exact match
+block ads.example.test
+allow static.ads.example.test
+block =tracker.example.test

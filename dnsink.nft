@@ -1,0 +1,15 @@
+# Enable only the required hooks. Narrow by interface on shared routers.
+table inet dnsink {
+    chain forward {
+        type filter hook forward priority filter + 10; policy accept;
+        udp sport 53 queue flags bypass to 0
+    }
+    # chain input {
+    #     type filter hook input priority filter + 10; policy accept;
+    #     udp sport 53 queue flags bypass to 0
+    # }
+    # chain output {
+    #     type filter hook output priority filter + 10; policy accept;
+    #     udp sport 53 queue flags bypass to 0
+    # }
+}
